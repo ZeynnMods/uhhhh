@@ -1,0 +1,103 @@
+name: Build SoulForge
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Minecraft 26.3
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.8.0'
+
+      # The repository only needs the ZIP and this workflow file.
+      - name: Unzip project
+        shell: bash
+        run: |
+          shopt -s nullglob nocaseglob
+          zips=(SoulForge*.zip)
+          if [ ${#zips[@]} -ne 1 ]; then
+            echo "::error::Put exactly one SoulForge ZIP in the repository root (found ${#zips[@]})"
+            exit 1
+          fi
+          # Remove any older extracted copy so only the ZIP's files are built.
+          rm -rf src tools build.gradle settings.gradle gradle.properties
+          unzip -q -o "${zips[0]}" -x '.github/*'
+          test -f build.gradle || { echo "::error::build.gradle is not at the top level of the ZIP"; exit 1; }
+
+      - name: Test prices and odds
+        shell: bash
+        run: python3 tools/test_offline.py
+
+      - name: Build mod JAR
+        shell: bash
+        run: gradle build --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Upload mod JAR
+        uses: actions/upload-artifact@v7
+        with:
+          name: SoulForge-26.3
+          path: build/libs/SoulForge-26.3.jar
+          if-no-files-found: error
+
+      - name: Fallback JAR without eyes and crown
+        if: failure()
+        shell: bash
+        run: |
+          if gradle build --no-daemon -PnoVisuals; then
+            mkdir -p fallback
+            cp build/libs/SoulForge-26.3.jar fallback/SoulForge-26.3-no-visuals.jar
+          fi
+
+      - name: Upload fallback JAR
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: SoulForge-26.3-no-visuals
+          path: fallback/*.jar
+          if-no-files-found: ignore
+
+      - name: Boot test server
+        shell: bash
+        env:
+          SOULFORGE_SMOKETEST: '1'
+        run: |
+          mkdir -p run
+          echo 'eula=true' > run/eula.txt
+          # The self test generates chunks in one tick, so turn the watchdog off.
+          echo 'max-tick-time=-1' > run/server.properties
+          timeout --kill-after=30s 900s \
+            gradle runServer --no-daemon --stacktrace 2>&1 | tee server.log
+          grep -F 'SOULFORGE ORE SAMPLE' run/logs/latest.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -F 'SOULFORGE UNPRICED' run/logs/latest.log | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -F 'SOULFORGE SELFTEST PASSED' run/logs/latest.log
+
+      - name: Show errors
+        if: failure()
+        run: |
+          {
+            echo "### Errors"
+            echo '```'
+            cat build.log server.log 2>/dev/null \
+              | grep -E -A6 'error:|What went wrong|SELFTEST FAILED|Mixin apply|Exception' \
+              | head -n 80
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
